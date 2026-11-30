@@ -134,15 +134,14 @@ async def on_ready():
     if not hasattr(bot, "_synced_commands"):
         bot._synced_commands = True
         try:
-            # Sincronización global (puede tardar hasta 1 hora en propagarse)
             print("[SYNC] Iniciando sincronizacion de comandos slash...", flush=True)
 
             if slash_command_guild_id:
                 guild = discord.Object(id=slash_command_guild_id)
-                # Los comandos definidos en el Cog se registran globalmente.
-                # Para que aparezcan de inmediato en un servidor de pruebas,
-                # hay que copiarlos explícitamente a su command tree local.
+                # Copiar comandos globales al guild para sincronización inmediata
                 bot.tree.copy_global_to(guild=guild)
+                # Limpiar comandos globales para evitar duplicados (globales + guild)
+                bot.tree.clear_commands(guild=None)
                 synced = await bot.tree.sync(guild=guild)
                 sync_scope = f"servidor {slash_command_guild_id}"
             else:
