@@ -31,8 +31,12 @@ from .config import (
     CURRENCY_NAME,
     CURRENCY_SYMBOL,
     DATA_FILE_PATH,
+    DUEL_CHANNEL_ID,
+    DUEL_INVITE_TIMEOUT,
     GIPHY_API_KEY,
     INACTIVITY_STAGE_1_HOURS,
+    INACTIVITY_STAGE_2_HOURS,
+    INACTIVITY_STAGE_3_HOURS,
     KUDZU_DURATION_SECONDS,
     LOCKPICK_FAIL_THRESHOLD,
     LOTTERY_BASE_JACKPOT,
@@ -70,6 +74,7 @@ from .lore import (
     IVY_BLACKJACK_LOSS_QUOTES,
     IVY_BLACKJACK_NATURAL_QUOTES,
     IVY_BLACKJACK_PUSH_QUOTES,
+    IVY_BLACKJACK_WIN_QUOTES,
     IVY_COIN_LOSS_QUOTES,
     IVY_COIN_WIN_QUOTES,
     IVY_PARADOX_REWIND_QUOTES,
@@ -1707,23 +1712,233 @@ class Economy(EconomyEventsMixin, EconomyDuelsMixin, commands.Cog):
             if user_id == leader_id or victim_id == leader_id or robber_total >= leader_wealth:
                 await self.actualizar_rol_millonario(guild, announce_channel=channel)
 
-    async def _blackjack_impl(self, interaction: discord.Interaction, monto: str):
+    async def _blackjack_impl(self, source, monto: str):
         """Implementación compartida para /blackjack y %blackjack."""
-        await interaction.response.send_message(
-            "⚠️ /blackjack en desarrollo. Usa %blackjack por ahora."
-        )
+        user_id, _author, _guild, channel = self._get_source_info(source)
 
-    async def _tienda_impl(self, interaction: discord.Interaction):
+        # 1. Validación de cárcel
+        async with self.db.lock:
+            user = await self.db.get_user_data(user_id)
+            in_prison, remaining_prison = self._is_in_prison(user)
+            if in_prison:
+                time_str = self._format_time(remaining_prison)
+                quote = random.choice(IVY_PRISON_WARNING_QUOTES).format(time=time_str)
+                embed = discord.Embed(
+                    title="🚨 ¡Estás en Cana, Chacho!",
+                    description=quote,
+                    color=discord.Color.red(),
+                )
+                embed.set_footer(text="Ivy no deja jugar a las cartas a los presos.")
+                await self._send_response(source, embed)
+                return
+
+            # 2. Partida activa previa
+            if user_id in self.active_blackjacks:
+                embed = discord.Embed(
+                    title="❌ Partida Activa",
+                    description=(
+                        "¡Ey, chacho! Ya tienes una mano de Blackjack abierta en la mesa. "
+                        "¡Termina esa partida antes de pedir más cartas!"
+                    ),
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            # 3. Validación y descuento de apuesta inicial
+            wallet = user["wallet"]
+            parsed_amount = self._parse_amount(monto, wallet)
+            if parsed_amount is None:
+                embed = discord.Embed(
+                    title="❌ Monto Inválido",
+                    description="Pon un monto válido en números positivos o escribe `all`.",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            if parsed_amount > wallet or parsed_amount == 0:
+                embed = discord.Embed(
+                    title="❌ Fondos Insuficientes",
+                    description=f"¡Te faltan almas en los bolsillos, chacho! Solo tienes **{wallet:,} {CURRENCY_SYMBOL}** en mano.",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            # Descontar apuesta inicial para evitar doble gasto
+            user["wallet"] -= parsed_amount
+            await self.db.save()
+
+        # Registrar partida activa
+        self.active_blackjacks.add(user_id)
+
+        # 4. Barajar y repartir cartas iniciales
+        deck = Deck()
+        player_hand = [deck.draw(), deck.draw()]
+        dealer_hand = [deck.draw(), deck.draw()]
+
+        player_natural = is_natural_blackjack(player_hand)
+        dealer_natural = is_natural_blackjack(dealer_hand)
+
+        # 5. Caso Blackjack Natural inmediato
+        if player_natural or dealer_natural:
+            self.active_blackjacks.discard(user_id)
+
+            async with self.db.lock:
+                user = await self.db.get_user_data(user_id)
+
+                if player_natural and dealer_natural:
+                    # Empate de Blackjacks: devuelve apuesta
+                    user["wallet"] += parsed_amount
+                    await self.db.save()
+
+                    quote = random.choice(IVY_BLACKJACK_PUSH_QUOTES).format(total=21)
+                    embed = discord.Embed(
+                        title="⚖️ ¡Doble Blackjack! Empate en la Mesa (Push)",
+                        description=f"{quote}\n\n🔄 **Apuesta recuperada:** {parsed_amount:,} {CURRENCY_SYMBOL}\n💵 **Billetera:** {user['wallet']:,} {CURRENCY_SYMBOL}",
+                        color=discord.Color.light_grey(),
+                    )
+                    await self._send_response(source, embed)
+                    return
+
+                if player_natural:
+                    # Jugador tiene Blackjack natural: paga 3:2
+                    ganancia = int(parsed_amount * 1.5)
+                    user["wallet"] += parsed_amount + ganancia
+                    user["stats"]["gambles_won"] = user["stats"].get("gambles_won", 0) + 1
+                    await self.db.save()
+
+                    quote = random.choice(IVY_BLACKJACK_WIN_QUOTES).format(
+                        amount=ganancia, currency=CURRENCY_SYMBOL
+                    )
+                    embed = discord.Embed(
+                        title="🃏 ¡BLACKJACK NATURAL!",
+                        description=f"{quote}\n\n💰 **Ganancia (3:2):** +{ganancia:,} {CURRENCY_SYMBOL}\n💵 **En mano:** {user['wallet']:,} {CURRENCY_SYMBOL}",
+                        color=discord.Color.gold(),
+                    )
+                    await self._send_response(source, embed)
+                    return
+
+                if dealer_natural:
+                    # Dealer tiene Blackjack: jugador pierde
+                    user["stats"]["gambles_lost"] = user["stats"].get("gambles_lost", 0) + 1
+                    user["last_loss"] = {
+                        "amount": parsed_amount,
+                        "game": "Blackjack (Dealer Natural)",
+                        "timestamp": time.time(),
+                        "reverted": False,
+                    }
+                    tax = max(1, int(parsed_amount * 0.01))
+                    lottery = await self.db.get_lottery_data()
+                    lottery["jackpot"] = lottery.get("jackpot", LOTTERY_BASE_JACKPOT) + tax
+                    await self.db.save_lottery_data(lottery)
+
+                    quote = random.choice(IVY_BLACKJACK_LOSS_QUOTES).format(
+                        amount=parsed_amount, currency=CURRENCY_SYMBOL
+                    )
+                    embed = discord.Embed(
+                        title="🃏 Blackjack del Crupier",
+                        description=f"{quote}\n\n💸 **Pérdida:** -{parsed_amount:,} {CURRENCY_SYMBOL}\n💵 **Te quedaron:** {user['wallet']:,} {CURRENCY_SYMBOL}",
+                        color=discord.Color.red(),
+                    )
+                    await self._send_response(source, embed)
+                    return
+
+        # 6. Juego normal - crear vista interactiva
+        view = BlackjackView(self, user_id, parsed_amount, deck, player_hand, dealer_hand, channel)
+        embed = await view.build_embed()
+        await self._send_response(source, embed, view=view)
+
+    async def _tienda_impl(self, source):
         """Implementación compartida para /tienda y %tienda."""
-        await interaction.response.send_message("⚠️ /tienda en desarrollo. Usa %tienda por ahora.")
+        user_id, author, _guild, _channel = self._get_source_info(source)
 
-    async def _comprar_impl(self, interaction: discord.Interaction, item: str, cantidad: int):
+        user_data = await self.db.get_user_data(user_id)
+        view = ShopView(self, author)
+        embed = view.build_embed(user_data)
+        await self._send_response(source, embed, view=view)
+
+    async def _comprar_impl(self, source, item: str, cantidad: int = 1):
         """Implementación compartida para /comprar y %comprar."""
-        await interaction.response.send_message("⚠️ /comprar en desarrollo. Usa %comprar por ahora.")
+        user_id, _author, _guild, _channel = self._get_source_info(source)
 
-    async def _inv_impl(self, interaction: discord.Interaction, target: discord.User):
+        item_obj = get_item(item)
+        if not item_obj:
+            valid_items = ", ".join([f"`{k}`" for k in CATALOG])
+            embed = discord.Embed(
+                title="❌ Artículo No Encontrado",
+                description=f"No encontré ningún artículo llamado `{item}` en el mercado de Ivy.\nArtículos disponibles: {valid_items}. Usá `/tienda` para verlos con detalle.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        if cantidad <= 0:
+            embed = discord.Embed(
+                title="❌ Cantidad Inválida",
+                description="Debes comprar al menos 1 unidad, chacho.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        async with self.db.lock:
+            user_data = await self.db.get_user_data(user_id)
+            wallet = user_data.get("wallet", 0)
+            total_price = item_obj.price * cantidad
+
+            if wallet < total_price:
+                embed = discord.Embed(
+                    title="❌ Fondos Insuficientes",
+                    description=f"¡Te faltan almas en la mano! Comprar **{cantidad}x {item_obj.name}** cuesta **{total_price:,} {CURRENCY_SYMBOL}** y solo tienes **{wallet:,} {CURRENCY_SYMBOL}** en el bolsillo.",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            inv = get_user_inventory(user_data)
+            current_count = inv.get(item_obj.item_id, 0)
+            if current_count + cantidad > item_obj.max_stack:
+                disponibles = max(0, item_obj.max_stack - current_count)
+                embed = discord.Embed(
+                    title="❌ Sin Espacio en Mochila",
+                    description=f"No tienes tanto espacio en la mochila para eso. Límite máximo: **{item_obj.max_stack} unidades**.\nActualmente tienes **{current_count}** (solo puedes comprar **{disponibles}** más).",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            user_data["wallet"] -= total_price
+            inv[item_obj.item_id] = current_count + cantidad
+            await self.db.save()
+
+        quote = random.choice(IVY_SHOP_BUY_QUOTES).format(
+            item_name=f"{item_obj.emoji} {item_obj.name}",
+            price=total_price,
+            currency=CURRENCY_SYMBOL,
+        )
+        embed = discord.Embed(
+            title="🛒 ¡Compra Realizada con Éxito!",
+            description=(
+                f"{quote}\n\n"
+                f"📦 **Llevas en tu mochila:** {inv[item_obj.item_id]}/{item_obj.max_stack} unidades\n"
+                f"💵 **Almas restantes en mano:** {user_data['wallet']:,} {CURRENCY_SYMBOL}\n\n"
+                f"💡 *Revisa tus cosas con `/inv` o actívalas con `/usar <item>`.*"
+            ),
+            color=discord.Color.teal(),
+        )
+        await self._send_response(source, embed)
+
+    async def _inv_impl(self, source, target: discord.User | None = None):
         """Implementación compartida para /inv y %inv."""
-        await interaction.response.send_message("⚠️ /inv en desarrollo. Usa %inv por ahora.")
+        _user_id, author, _guild, _channel = self._get_source_info(source)
+        target_user = target or author
+
+        user_data = await self.db.get_user_data(target_user.id)
+        view = InventoryView(self, target_user)
+        embed = view.build_embed(user_data)
+        await self._send_response(source, embed)
 
     async def _usar_impl(self, source, item: str):
         """Implementación compartida para /usar y %usar."""
@@ -1867,27 +2082,425 @@ class Economy(EconomyEventsMixin, EconomyDuelsMixin, commands.Cog):
             )
             await self._send_response(source, embed)
 
-    async def _loteria_impl(self, interaction: discord.Interaction):
+    async def _loteria_impl(self, source):
         """Implementación compartida para /loteria y %loteria."""
-        await interaction.response.send_message("⚠️ /loteria en desarrollo. Usa %loteria por ahora.")
+        user_id, _author, guild, _channel = self._get_source_info(source)
 
-    async def _ticket_impl(self, interaction: discord.Interaction, cantidad: int):
+        embed = await self.lottery.build_embed_async(user_id, guild)
+        await self._send_response(source, embed)
+
+    async def _ticket_impl(self, source, cantidad: str = "1"):
         """Implementación compartida para /ticket y %ticket."""
-        await interaction.response.send_message("⚠️ /ticket en desarrollo. Usa %ticket por ahora.")
+        user_id, _author, _guild, _channel = self._get_source_info(source)
 
-    async def _rank_impl(self, interaction: discord.Interaction):
+        qty = 1
+        user_proxy = await self.db.get_user_data(user_id)
+        wallet = user_proxy.get("wallet", 0)
+        lottery = await self.lottery.get_lottery_data()
+        user_tickets = lottery.get("tickets", {}).get(str(user_id), 0)
+        available_quota = max(0, LOTTERY_MAX_TICKETS_PER_USER - user_tickets)
+
+        clean_qty = (cantidad or "1").lower().strip()
+        if clean_qty in ["all", "todo", "max"]:
+            max_by_wallet = wallet // LOTTERY_TICKET_PRICE
+            qty = min(available_quota, max_by_wallet)
+            if qty <= 0:
+                if available_quota <= 0:
+                    embed = discord.Embed(
+                        title="❌ Límite Alcanzado",
+                        description=f"Ya tienes el máximo de **{LOTTERY_MAX_TICKETS_PER_USER} tickets** permitidos por sorteo.",
+                        color=discord.Color.red(),
+                    )
+                else:
+                    embed = discord.Embed(
+                        title="❌ Fondos Insuficientes",
+                        description=f"No te alcanza ni para 1 ticket ({LOTTERY_TICKET_PRICE:,} {CURRENCY_SYMBOL}).",
+                        color=discord.Color.red(),
+                    )
+                await self._send_response(source, embed)
+                return
+        else:
+            try:
+                qty = int(clean_qty)
+            except ValueError:
+                embed = discord.Embed(
+                    title="❌ Entrada Inválida",
+                    description="Ingresa un número válido de tickets o `max`.",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+        success, msg, total_user, current_jackpot = await self.lottery.buy_tickets(user_id, qty)
+        if not success:
+            embed = discord.Embed(
+                title="❌ Error",
+                description=msg,
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        embed = discord.Embed(
+            title="🎟️ ¡Boletos de Lotería Adquiridos!",
+            description=(
+                f"{msg}\n\n"
+                f"📊 **Tus boletos para el sorteo:** **{total_user} / {LOTTERY_MAX_TICKETS_PER_USER}**\n"
+                f"💰 **Pozo Acumulado:** **{current_jackpot:,} {CURRENCY_SYMBOL}**\n\n"
+                f"💡 *Revisa las probabilidades de todos los vecinos con `/loteria`.*"
+            ),
+            color=discord.Color.gold(),
+        )
+        await self._send_response(source, embed)
+
+    async def _rank_impl(self, source):
         """Implementación compartida para /rank y %rank."""
-        await interaction.response.send_message("⚠️ /rank en desarrollo. Usa %rank por ahora.")
+        user_id, _author, guild, _channel = self._get_source_info(source)
 
-    async def _duelo_impl(
-        self, interaction: discord.Interaction, oponente: discord.User, monto: str
-    ):
+        if not guild:
+            embed = discord.Embed(
+                title="❌ Solo en Servidor",
+                description="El ranking solo funciona en servidores.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        # Sincronizar y obtener el rol del más millonario
+        await self.actualizar_rol_millonario(guild)
+        role = self._get_richest_role(guild)
+
+        async with self.db.lock:
+            all_users = await self.db.get_all_users()
+
+            # Ordenar usuarios por patrimonio total (mano + banco), asegurando solo IDs de usuarios reales
+            sorted_users = [
+                (uid_str, data)
+                for uid_str, data in all_users.items()
+                if uid_str.isdigit() and isinstance(data, dict)
+            ]
+            sorted_users.sort(
+                key=lambda item: item[1].get("wallet", 0) + item[1].get("bank", 0), reverse=True
+            )
+
+            # Buscar la posición del autor en el ranking
+            author_id_str = str(user_id)
+            author_rank = None
+            author_total = 0
+            for idx, (uid_str, data) in enumerate(sorted_users, start=1):
+                if uid_str == author_id_str:
+                    author_rank = idx
+                    author_total = data.get("wallet", 0) + data.get("bank", 0)
+                    break
+
+        embed = discord.Embed(
+            title="🏆 Ranking de Almas de Spanish Harlem",
+            description="Desde las cornisas más altas las gárgolas vemos todo, y sabemos muy bien quiénes son los más forrados de almas en el barrio.",
+            color=discord.Color.gold(),
+        )
+
+        lines = []
+        rank_num = 1
+        for uid_str, data in sorted_users:
+            if rank_num > 10:
+                break
+            try:
+                uid = int(uid_str)
+            except ValueError:
+                continue
+            user_obj = guild.get_member(uid)
+
+            # Si no estaba en caché, intentamos obtenerlo de la API de Discord para este servidor
+            if user_obj is None:
+                try:
+                    user_obj = await guild.fetch_member(uid)
+                except (discord.NotFound, discord.HTTPException):
+                    user_obj = None
+
+            # Si se encuentra en el servidor usamos su display_name; si se fue, buscamos su nombre global
+            if user_obj:
+                name = user_obj.display_name
+            else:
+                try:
+                    global_user = await self.bot.fetch_user(uid)
+                    name = f"{global_user.display_name} (Fuera del server)"
+                except Exception:
+                    name = f"Vecino ({uid_str})"
+
+            total = data.get("wallet", 0) + data.get("bank", 0)
+            is_richest = rank_num == 1 and total > 0
+
+            crown = " 👑" if is_richest else ""
+            tag = f" `[{role.name}]`" if (is_richest and role) else ""
+            inactivity_tag = ""
+            if is_richest and total >= ROBIN_HOOD_MIN_WALLET:
+                async with self.db.lock:
+                    richest_data = await self.db.get_user_data(uid)
+                    last_gamble_ts = richest_data.get("last_gamble", 0)
+                    if last_gamble_ts > 0:
+                        inactive_seconds = time.time() - last_gamble_ts
+                        if inactive_seconds >= INACTIVITY_STAGE_3_HOURS * 3600:
+                            inactivity_tag = " ⚠️[72h+]"
+                        elif inactive_seconds >= INACTIVITY_STAGE_2_HOURS * 3600:
+                            inactivity_tag = " ⚠️[48h+]"
+                        elif inactive_seconds >= INACTIVITY_STAGE_1_HOURS * 3600:
+                            inactivity_tag = " ⚠️[24h+]"
+
+            lines.append(
+                f"**#{rank_num}** {name}{crown}{tag}{inactivity_tag} — **{total:,} {CURRENCY_SYMBOL}**"
+            )
+            rank_num += 1
+
+        embed.add_field(
+            name="🥇 Top 10", value="\n".join(lines) if lines else "Sin datos.", inline=False
+        )
+
+        if author_rank:
+            embed.add_field(
+                name="📍 Tu Posición",
+                value=f"Estás en el puesto **#{author_rank}** con **{author_total:,} {CURRENCY_SYMBOL}**.",
+                inline=False,
+            )
+        else:
+            embed.add_field(
+                name="📍 Tu Posición",
+                value="No apareces en el ranking (patrimonio 0).",
+                inline=False,
+            )
+
+        await self._send_response(source, embed)
+
+    async def _duelo_impl(self, source, oponente: discord.User, monto: str):
         """Implementación compartida para /duelo y %duelo."""
-        await interaction.response.send_message("⚠️ /duelo en desarrollo. Usa %duelo por ahora.")
+        user_id, author, guild, channel = self._get_source_info(source)
 
-    async def _bet_impl(self, interaction: discord.Interaction, lado: discord.User, monto: str):
+        if guild is None:
+            embed = discord.Embed(
+                title="❌ Solo en Servidor",
+                description="Los duelos solo se pueden celebrar en las calles de un servidor.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        # Restricción de canal si DUEL_CHANNEL_ID está configurado
+        if DUEL_CHANNEL_ID and channel and channel.id != DUEL_CHANNEL_ID:
+            embed = discord.Embed(
+                title="❌ Canal Incorrecto",
+                description=f"Los duelos solo se pueden celebrar en el callejón asignado: <#{DUEL_CHANNEL_ID}>.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        guild_id = guild.id
+
+        # 1. Un solo duelo a la vez por servidor
+        if guild_id in self.active_duels or guild_id in self.pending_challenges:
+            embed = discord.Embed(
+                title="❌ Duelo en Curso",
+                description="Ya hay un duelo en curso o un desafío pendiente en este barrio. ¡Un combate a la vez, chacho!",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        if oponente.id == user_id:
+            embed = discord.Embed(
+                title="❌ Objetivo Inválido",
+                description="No puedes retarte a ti mismo, chacho. Busca a alguien con quien medir fuerzas.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+        if oponente.bot:
+            embed = discord.Embed(
+                title="❌ Objetivo Inválido",
+                description="Las gárgolas no apostamos contra bots, no tienen almas que perder.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        async with self.db.lock:
+            attacker_data = await self.db.get_user_data(user_id)
+            enemy_data = await self.db.get_user_data(oponente.id)
+
+            attacker_total = attacker_data.get("wallet", 0) + attacker_data.get("bank", 0)
+            enemy_total = enemy_data.get("wallet", 0) + enemy_data.get("bank", 0)
+
+            stake = self._parse_amount(monto, attacker_total)
+            if stake is None or stake <= 0:
+                embed = discord.Embed(
+                    title="❌ Apuesta Inválida",
+                    description="La apuesta debe ser un número entero positivo.",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            if stake > attacker_total:
+                embed = discord.Embed(
+                    title="❌ Fondos Insuficientes",
+                    description=f"No tienes suficientes almas en tu fortuna total (billetera + cornisa). Tu patrimonio total es de **{attacker_total:,} {CURRENCY_SYMBOL}**.",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            if stake > enemy_total:
+                embed = discord.Embed(
+                    title="❌ Oponente sin Fondos",
+                    description=f"{oponente.display_name} no tiene suficientes almas en su fortuna total para igualar esa apuesta (su patrimonio total es de **{enemy_total:,} {CURRENCY_SYMBOL}**).",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+        # Registrar desafío pendiente para evitar desafíos solapados
+        self.pending_challenges.add(guild_id)
+
+        invite_deadline = int(time.time() + DUEL_INVITE_TIMEOUT)
+        embed_desafio = discord.Embed(
+            title="⚔️ ¡DESAFÍO A DUELO EN SPANISH HARLEM!",
+            description=(
+                f"**{author.mention}** ha desafiado a **{oponente.mention}** a un combate en el callejón.\n\n"
+                f"💰 **Apuesta individual:** **{stake:,} {CURRENCY_SYMBOL}**\n"
+                f"🏆 **Pozo inicial del ganador:** **{stake * 2:,} {CURRENCY_SYMBOL}**\n\n"
+                f"⚠️ *¡Atención! Ambos duelistas deben tener las almas **en mano (billetera)** para poder pelear. "
+                f"Si las tienen en el banco, retírenlas con `/withdraw {stake}` antes de aceptar.*\n\n"
+                f"⏳ {oponente.mention}, tienes hasta <t:{invite_deadline}:R> (<t:{invite_deadline}:T>) para decidir:\n"
+                f"• Reacciona con ✅ para **Aceptar el duelo**\n"
+                f"• Reacciona con ❌ para **Rechazar y huir**"
+            ),
+            color=discord.Color.red(),
+        )
+        embed_desafio.set_footer(
+            text=f"Desafío emitido por {author.display_name} • Ivy Arena System"
+        )
+
+        msg = await self._send_response(source, embed_desafio)
+
+        # Para slash commands, el mensaje se envía via followup o response
+        # Necesitamos agregar las reacciones al mensaje
+        if hasattr(msg, "add_reaction"):
+            await msg.add_reaction("✅")
+            await msg.add_reaction("❌")
+        elif channel:
+            # Para Interaction, el mensaje se envía a través de followup
+            try:
+                followup_msg = await channel.fetch_message(msg.id) if hasattr(msg, "id") else None
+                if followup_msg:
+                    await followup_msg.add_reaction("✅")
+                    await followup_msg.add_reaction("❌")
+            except Exception:
+                pass
+
+        # Guardar datos del desafío pendiente
+        self.pending_challenges[guild_id] = {
+            "attacker": author,
+            "enemy": oponente,
+            "stake": stake,
+            "message_id": msg.id if hasattr(msg, "id") else None,
+            "channel_id": channel.id if channel else None,
+            "expires_at": time.time() + DUEL_INVITE_TIMEOUT,
+        }
+
+    async def _bet_impl(self, source, lado: discord.User, monto: str):
         """Implementación compartida para /bet y %bet."""
-        await interaction.response.send_message("⚠️ /bet en desarrollo. Usa %bet por ahora.")
+        user_id, author, guild, channel = self._get_source_info(source)
+
+        if guild is None:
+            return
+
+        # Restricción de canal si DUEL_CHANNEL_ID está configurado
+        if DUEL_CHANNEL_ID and channel and channel.id != DUEL_CHANNEL_ID:
+            embed = discord.Embed(
+                title="❌ Canal Incorrecto",
+                description=f"Las apuestas de combate solo se pueden realizar en el callejón asignado: <#{DUEL_CHANNEL_ID}>.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        guild_id = guild.id
+        duel = self.active_duels.get(guild_id)
+
+        if duel is None:
+            embed = discord.Embed(
+                title="❌ Sin Duelo Activo",
+                description="No hay ningún duelo activo en este momento en el barrio.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        if duel["ends_at"] <= time.time():
+            embed = discord.Embed(
+                title="❌ Apuestas Cerradas",
+                description="Las apuestas para este combate ya cerraron. ¡La pelea está en su clímax!",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        if lado.id not in (duel["attacker"].id, duel["enemy"].id):
+            embed = discord.Embed(
+                title="❌ Combatiente Inválido",
+                description=f"Solo puedes apostar por uno de los combatientes actuales: **{duel['attacker'].display_name}** o **{duel['enemy'].display_name}**.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        if user_id in (duel["attacker"].id, duel["enemy"].id):
+            embed = discord.Embed(
+                title="❌ No Permitido",
+                description="Los duelistas no pueden apostar por fuera, ya tienen su bolsa y su honra en juego.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        if user_id in duel["bets"]:
+            embed = discord.Embed(
+                title="❌ Ya Apostaste",
+                description="Ya tienes una apuesta registrada en este combate. ¡No se puede cambiar de bando!",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        async with self.db.lock:
+            bettor_data = await self.db.get_user_data(user_id)
+            amount = self._parse_amount(monto, bettor_data["wallet"])
+            if amount is None or amount <= 0 or amount > bettor_data["wallet"]:
+                embed = discord.Embed(
+                    title="❌ Fondos Insuficientes",
+                    description=f"Fondos insuficientes en mano. Solo tienes **{bettor_data['wallet']:,} {CURRENCY_SYMBOL}**.",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            bettor_data["wallet"] -= amount
+            await self.db.save()
+
+        duel["bets"][user_id] = {
+            "user": author,
+            "side_id": lado.id,
+            "amount": amount,
+        }
+
+        embed = discord.Embed(
+            title="💰 ¡Apuesta Registrada!",
+            description=(
+                f"{author.mention} ha apostado **{amount:,} {CURRENCY_SYMBOL}** por **{lado.display_name}**.\n"
+                f"¡Que la suerte te acompañe, chacho!"
+            ),
+            color=discord.Color.green(),
+        )
+        await self._send_response(source, embed)
 
     async def _rebobinar_impl(self, source):
         """Implementación compartida para /rebobinar y %rebobinar."""
