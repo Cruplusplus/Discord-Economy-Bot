@@ -1725,9 +1725,147 @@ class Economy(EconomyEventsMixin, EconomyDuelsMixin, commands.Cog):
         """Implementación compartida para /inv y %inv."""
         await interaction.response.send_message("⚠️ /inv en desarrollo. Usa %inv por ahora.")
 
-    async def _usar_impl(self, interaction: discord.Interaction, item: str):
+    async def _usar_impl(self, source, item: str):
         """Implementación compartida para /usar y %usar."""
-        await interaction.response.send_message("⚠️ /usar en desarrollo. Usa %usar por ahora.")
+        user_id, _author, guild, channel = self._get_source_info(source)
+
+        item_obj = get_item(item)
+        if not item_obj:
+            embed = discord.Embed(
+                title="❌ Artículo Desconocido",
+                description=f"No reconozco el artículo `{item}`. Revisá tu inventario con `/inv`.",
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        if not item_obj.usable:
+            embed = discord.Embed(
+                title="⚠️ Artículo Pasivo",
+                description=(
+                    f"El **{item_obj.name}** es un artilugio pasivo. No se activa manualmente: "
+                    f"permanece en tu inventario y entra en acción automáticamente cuando hace falta."
+                ),
+                color=discord.Color.orange(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        # El Cronómetro de Paradox maneja su propia transacción atómica y lock
+        if item_obj.item_id == "paradox_chrono":
+            ok, result = await self.execute_temporal_rewind(user_id)
+            if not ok:
+                embed = discord.Embed(
+                    title="❌ No se pudo Rebobinar",
+                    description=result,
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            quote = random.choice(IVY_PARADOX_REWIND_QUOTES).format(
+                amount=result["amount"], currency=CURRENCY_SYMBOL
+            )
+            embed = discord.Embed(
+                title="⏳ ¡PARADOJA TEMPORAL: LÍNEA DE TIEMPO REBOBINADA!",
+                description=(
+                    f"{quote}\n\n"
+                    f"🎲 **Tirada revertida:** {result['game']}\n"
+                    f"💵 **Almas actuales en mano:** **{result['wallet']:,} {CURRENCY_SYMBOL}**"
+                ),
+                color=discord.Color.purple(),
+            )
+            embed.set_footer(
+                text="El Cronómetro de Paradox se ha consumido en la fractura temporal."
+            )
+            await self._send_response(source, embed)
+
+            if guild:
+                leader_id, leader_wealth = self._top_leader_cache.get(guild.id, (0, 0))
+                if user_id == leader_id or result["wallet"] >= leader_wealth:
+                    await self.actualizar_rol_millonario(guild, announce_channel=channel)
+            return
+
+        now = time.time()
+        async with self.db.lock:
+            user_data = await self.db.get_user_data(user_id)
+            inv = get_user_inventory(user_data)
+            buffs = get_user_buffs(user_data)
+            count = inv.get(item_obj.item_id, 0)
+
+            if count <= 0:
+                embed = discord.Embed(
+                    title="❌ Sin Stock",
+                    description=f"No tienes ningún **{item_obj.name}** en tu mochila. Cómpralo en la `/tienda`.",
+                    color=discord.Color.red(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            if item_obj.item_id == "carlos_coffee":
+                inv[item_obj.item_id] -= 1
+                current_until = max(now, buffs.get("coffee_until", 0.0))
+                buffs["coffee_until"] = current_until + COFFEE_DURATION_SECONDS
+                await self.db.save()
+
+                rem = int(buffs["coffee_until"] - now)
+                m = rem // 60
+                embed = discord.Embed(
+                    title="☕ ¡GLUP, GLUP, GLUP!",
+                    description=(
+                        f"Te tomaste el café bien cargado de Carlos.\n"
+                        f"¡Sientes una descarga de energía directa al corazón de piedra!\n\n"
+                        f"⚡ **Efecto:** Tu cooldown de `/work` se redujo a solo **{COFFEE_WORK_COOLDOWN} segundos**.\n"
+                        f"⏳ **Duración restante:** {m} minutos.\n"
+                        f"📦 Te quedan **{inv[item_obj.item_id]}** café(s) en la mochila."
+                    ),
+                    color=discord.Color.brown(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            elif item_obj.item_id == "kudzu_seeds":
+                inv[item_obj.item_id] -= 1
+                current_until = max(now, buffs.get("kudzu_until", 0.0))
+                buffs["kudzu_until"] = current_until + KUDZU_DURATION_SECONDS
+                await self.db.save()
+
+                rem = int(buffs["kudzu_until"] - now)
+                h = rem // 3600
+                embed = discord.Embed(
+                    title="🌿 ¡SEMILLAS DE KUDZU ACTIVADAS!",
+                    description=(
+                        f"Las enredaderas místicas se entrelazan a tu alrededor protegiendo tus almas.\n\n"
+                        f"⚡ **Efecto:** Recibirás **+50% de almas bonus** en cualquier Soul Drop.\n"
+                        f"⏳ **Duración restante:** {h} horas.\n"
+                        f"📦 Te quedan **{inv[item_obj.item_id]}** semillas en la mochila."
+                    ),
+                    color=discord.Color.green(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            elif item_obj.item_id == "megaphone":
+                # Note: slash command for megaphone would need a different signature
+                # For now, redirect to prefix command
+                embed = discord.Embed(
+                    title="⚠️ Comando Parcial",
+                    description=(
+                        "El megáfono requiere un mensaje de texto. Usa el comando de prefijo:\n"
+                        "`%usar megaphone <mensaje>`"
+                    ),
+                    color=discord.Color.orange(),
+                )
+                await self._send_response(source, embed)
+                return
+
+            # Otros items usables futuros
+            embed = discord.Embed(
+                title="⚠️ No Implementado",
+                description=f"El uso de **{item_obj.name}** aún no está implementado en comandos slash.",
+                color=discord.Color.light_grey(),
+            )
+            await self._send_response(source, embed)
 
     async def _loteria_impl(self, interaction: discord.Interaction):
         """Implementación compartida para /loteria y %loteria."""
@@ -1751,11 +1889,39 @@ class Economy(EconomyEventsMixin, EconomyDuelsMixin, commands.Cog):
         """Implementación compartida para /bet y %bet."""
         await interaction.response.send_message("⚠️ /bet en desarrollo. Usa %bet por ahora.")
 
-    async def _rebobinar_impl(self, interaction: discord.Interaction):
+    async def _rebobinar_impl(self, source):
         """Implementación compartida para /rebobinar y %rebobinar."""
-        await interaction.response.send_message(
-            "⚠️ /rebobinar en desarrollo. Usa %rebobinar por ahora."
+        user_id, _author, guild, channel = self._get_source_info(source)
+
+        ok, result = await self.execute_temporal_rewind(user_id)
+        if not ok:
+            embed = discord.Embed(
+                title="❌ No se pudo Rebobinar",
+                description=result,
+                color=discord.Color.red(),
+            )
+            await self._send_response(source, embed)
+            return
+
+        quote = random.choice(IVY_PARADOX_REWIND_QUOTES).format(
+            amount=result["amount"], currency=CURRENCY_SYMBOL
         )
+        embed = discord.Embed(
+            title="⏳ ¡PARADOJA TEMPORAL: LÍNEA DE TIEMPO REBOBINADA!",
+            description=(
+                f"{quote}\n\n"
+                f"🎲 **Tirada revertida:** {result['game']}\n"
+                f"💵 **Almas actuales en mano:** **{result['wallet']:,} {CURRENCY_SYMBOL}**"
+            ),
+            color=discord.Color.purple(),
+        )
+        embed.set_footer(text="El Cronómetro de Paradox se ha consumido en la fractura temporal.")
+        await self._send_response(source, embed)
+
+        if guild:
+            leader_id, leader_wealth = self._top_leader_cache.get(guild.id, (0, 0))
+            if user_id == leader_id or result["wallet"] >= leader_wealth:
+                await self.actualizar_rol_millonario(guild, announce_channel=channel)
 
     async def _jail_impl(
         self, interaction: discord.Interaction, usuario: discord.User, minutos: int
