@@ -138,10 +138,11 @@ async def on_ready():
 
             if slash_command_guild_id:
                 guild = discord.Object(id=slash_command_guild_id)
-                # Copiar comandos globales al guild para sincronización inmediata
+                # Copiar comandos globales al guild
                 bot.tree.copy_global_to(guild=guild)
-                # Limpiar comandos globales para evitar duplicados (globales + guild)
+                # Limpiar comandos globales para evitar duplicados
                 bot.tree.clear_commands(guild=None)
+                # Un solo sync al guild (inmediato)
                 synced = await bot.tree.sync(guild=guild)
                 sync_scope = f"servidor {slash_command_guild_id}"
             else:
