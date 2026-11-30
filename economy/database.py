@@ -259,8 +259,7 @@ class UserDataProxy(MutableMapping):
 
     def setdefault(self, key, default=None):
         if key not in self._data:
-            self._data[key] = default
-            self._mark_field_dirty(key)
+            self[key] = default
         return self._data[key]
 
     def update(self, *args, **kwargs):
@@ -420,6 +419,7 @@ class DataManager:
             "prison_until": prison_until,
             "last_gamble": last_gamble,
             "last_paradox_rewind": last_paradox_rewind,
+            "last_loss": None,
             "inventory": inv,
             "buffs": buffs,
             "stats": stats,

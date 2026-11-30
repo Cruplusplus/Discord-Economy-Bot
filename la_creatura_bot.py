@@ -214,6 +214,17 @@ async def on_resumed():
     print("🟢 Conexión con Discord reanudada exitosamente.")
 
 
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if ctx.command and ctx.command.has_error_handler():
+        return
+    if ctx.cog and ctx.cog.has_error_handler():
+        return
+    print(f"[BOT ERROR] Error en comando {ctx.command}: {error}")
+
+
 for sig in (signal.SIGINT, signal.SIGTERM):
     try:
         signal.signal(sig, handle_signal)

@@ -3009,9 +3009,19 @@ class Economy(EconomyEventsMixin, EconomyDuelsMixin, commands.Cog):
         await self._work_impl(interaction)
 
     @app_commands.command(name="coin", description="Apuesta cara o cruz (x2)")
-    @app_commands.describe(monto="Cantidad a apostar (ej: 100, half, all)")
-    async def slash_coin(self, interaction: discord.Interaction, monto: str):
-        await self._coin_impl(interaction, monto)
+    @app_commands.describe(
+        eleccion="Elige cara o cruz", monto="Cantidad a apostar (ej: 100, half, all)"
+    )
+    @app_commands.choices(
+        eleccion=[
+            app_commands.Choice(name="Cara", value="cara"),
+            app_commands.Choice(name="Cruz", value="cruz"),
+        ]
+    )
+    async def slash_coin(
+        self, interaction: discord.Interaction, eleccion: app_commands.Choice[str], monto: str
+    ):
+        await self._coin_impl(interaction, eleccion.value, monto)
 
     @app_commands.command(name="ruleta", description="Apuesta a rojo/negro/verde en la ruleta")
     @app_commands.describe(
