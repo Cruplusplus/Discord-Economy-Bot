@@ -130,33 +130,6 @@ bot.setup_hook = setup_hook
 
 @bot.event
 async def on_ready():
-    # Sincronizar comandos slash al estar listo (solo la primera vez)
-    if not hasattr(bot, "_synced_commands"):
-        bot._synced_commands = True
-        try:
-            print("[SYNC] Iniciando sincronizacion de comandos slash...", flush=True)
-
-            if slash_command_guild_id:
-                guild = discord.Object(id=slash_command_guild_id)
-                # Copiar comandos globales al guild
-                bot.tree.copy_global_to(guild=guild)
-                # Limpiar comandos globales para evitar duplicados
-                bot.tree.clear_commands(guild=None)
-                # Un solo sync al guild (inmediato)
-                synced = await bot.tree.sync(guild=guild)
-                sync_scope = f"servidor {slash_command_guild_id}"
-            else:
-                synced = await bot.tree.sync()
-                sync_scope = "globalmente"
-
-            print(
-                f"[SYNC] {len(synced)} comandos slash sincronizados {sync_scope}: "
-                f"{[c.name for c in synced]}",
-                flush=True,
-            )
-        except (discord.HTTPException, discord.InvalidData) as e:
-            print(f"[ERROR] Error sincronizando comandos slash: {e}", flush=True)
-
     print(f"Bot conectado como {bot.user} (ID: {bot.user.id})", flush=True)
     if not console_manager.is_running:
         console_manager.start()
