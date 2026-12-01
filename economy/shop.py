@@ -389,9 +389,26 @@ class InventoryView(discord.ui.View):
                     f"{item.emoji} **{item.name}** x{count}{usar_hint}\n↳ *{item.description}*"
                 )
 
+        # Discord limita valores de campos embed a 1024 caracteres
+        # Truncar si es necesario y mostrar cuántos items quedan
+        MAX_FIELD_VALUE = 1020  # margen de seguridad
+        items_value = "\n\n".join(item_lines) if item_lines else ""
+        if len(items_value) > MAX_FIELD_VALUE:
+            # Buscar dónde cortar (en un salto de línea doble para no romper items)
+            truncated = items_value[:MAX_FIELD_VALUE]
+            last_double_nl = truncated.rfind("\n\n")
+            if last_double_nl > 200:  # asegurar que cortamos algo razonable
+                items_value = truncated[:last_double_nl]
+            else:
+                items_value = truncated
+            remaining_items = len(item_lines) - items_value.count("\n\n") - 1
+            if remaining_items < 0:
+                remaining_items = len(item_lines) - 1
+            items_value += f"\n\n... *y {remaining_items} artículo(s) más*"
+
         if item_lines:
             embed.add_field(
-                name="📦 Artículos en tu Posesión", value="\n\n".join(item_lines), inline=False
+                name="📦 Artículos en tu Posesión", value=items_value, inline=False
             )
         else:
             embed.add_field(
