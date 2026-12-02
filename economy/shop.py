@@ -407,9 +407,7 @@ class InventoryView(discord.ui.View):
             items_value += f"\n\n... *y {remaining_items} artículo(s) más*"
 
         if item_lines:
-            embed.add_field(
-                name="📦 Artículos en tu Posesión", value=items_value, inline=False
-            )
+            embed.add_field(name="📦 Artículos en tu Posesión", value=items_value, inline=False)
         else:
             embed.add_field(
                 name="📦 Artículos en tu Posesión",
