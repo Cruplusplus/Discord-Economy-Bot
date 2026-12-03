@@ -101,6 +101,8 @@ class ConsoleManager:
             "money": self._cmd_balance,
             "unjail": self._cmd_unjail,
             "jail": self._cmd_jail,
+            "resetwallet": self._cmd_resetwallet,
+            "rw": self._cmd_resetwallet,
             "event": self._cmd_event,
             "eventtest": self._cmd_event,
             "lottery": self._cmd_lottery,
@@ -140,6 +142,8 @@ class ConsoleManager:
 - bal <user_id>                      : Consulta el saldo y estado penal
 - unjail <user_id>                   : Libera a un usuario de prision
 - jail <user_id> [minutos]           : Envia a prision a un usuario
+- resetwallet <user_id>              : Resetea wallet/bank a 0 (mantiene stats/inventory)
+- resetwallet --all [guild_id]       : Resetea TODOS los usuarios (opcional: un servidor)
 - lottery [info|draw]                : Consulta estado del pozo o ejecuta el sorteo
 - migrate [json_path]                : Migra datos desde JSON legacy a SQLite
 - event <drop|trivia|raid|etc>       : Dispara un evento en el canal oficial
@@ -346,6 +350,96 @@ class ConsoleManager:
             await economy_cog.db.save()
 
         print(f"[CONSOLA] Usuario {user_id} encarcelado por {minutos} minutos.")
+
+    async def _cmd_resetwallet(self, args: list[str]) -> None:
+        """Resetea wallet y bank a 0, mantiene stats, inventory, buffs, prison, last_gamble, last_loss.
+        Uso:
+          resetwallet <user_id>                    - Resetea un usuario
+          resetwallet --all <guild_id>             - Resetea todos los usuarios de un servidor
+          resetwallet --all                        - Resetea todos los usuarios de todos los servidores
+        """
+        if not args:
+            print("[CONSOLA] Uso: resetwallet <user_id> | --all [guild_id]")
+            return
+
+        economy_cog = self.bot.get_cog("Economy")
+        if not economy_cog:
+            print("[CONSOLA] Modulo de economia no disponible.")
+            return
+
+        # Modo --all: todos los usuarios de un servidor o de todos
+        if args[0].lower() == "--all":
+            guild_id = None
+            if len(args) >= 2:
+                try:
+                    guild_id = int(args[1])
+                except ValueError:
+                    print("[CONSOLA] guild_id debe ser un numero.")
+                    return
+
+            target_guilds = []
+            if guild_id:
+                g = self.bot.get_guild(guild_id)
+                if not g:
+                    print(f"[CONSOLA] Servidor {guild_id} no encontrado en cache.")
+                    return
+                target_guilds = [g]
+            else:
+                target_guilds = list(self.bot.guilds)
+
+            if not target_guilds:
+                print("[CONSOLA] El bot no esta en ningun servidor.")
+                return
+
+            total_reset = 0
+            for g in target_guilds:
+                print(f"[CONSOLA] Procesando servidor: {g.name} ({g.id})...")
+                for member in g.members:
+                    if member.bot:
+                        continue
+                    async with economy_cog.db.lock:
+                        user_proxy = await economy_cog.db.get_user_data(member.id)
+                        old_wallet = user_proxy.get("wallet", 0)
+                        old_bank = user_proxy.get("bank", 0)
+                        if old_wallet == 0 and old_bank == 0:
+                            continue
+                        user_proxy["wallet"] = 0
+                        user_proxy["bank"] = 0
+                        await economy_cog.db.save()
+                        total_reset += 1
+                        print(f"  - {member.display_name} ({member.id}): {old_wallet:,} + {old_bank:,} -> 0")
+
+            print(f"[CONSOLA] Reset completado. {total_reset} usuarios reseteados en {len(target_guilds)} servidor(es).")
+            return
+
+        # Modo usuario único
+        try:
+            user_id = int(args[0])
+        except ValueError:
+            print("[CONSOLA] user_id debe ser un numero.")
+            return
+
+        async with economy_cog.db.lock:
+            user_proxy = await economy_cog.db.get_user_data(user_id)
+            old_wallet = user_proxy.get("wallet", 0)
+            old_bank = user_proxy.get("bank", 0)
+            user_proxy["wallet"] = 0
+            user_proxy["bank"] = 0
+            await economy_cog.db.save()
+
+        # Sincronizar rol de millonario en servidores donde está el usuario
+        for g in self.bot.guilds:
+            if g.get_member(user_id):
+                await economy_cog.actualizar_rol_millonario(g)
+
+        # Buscar nombre para output
+        user_obj = self.bot.get_user(user_id)
+        name_str = f"{user_obj.display_name} ({user_obj})" if user_obj else f"ID: {user_id}"
+
+        print(f"""
+[CONSOLA] Wallet reseteado para {name_str}
+  Antes: {old_wallet:,} en mano, {old_bank:,} en banco
+  Mantenidos: stats, inventory, buffs, prison, last_gamble, last_loss""")
 
     async def _cmd_event(self, args: list[str]) -> None:
         """Dispara un evento aleatorio o especifico en el canal oficial de economia."""
