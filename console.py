@@ -354,9 +354,10 @@ class ConsoleManager:
     async def _cmd_resetwallet(self, args: list[str]) -> None:
         """Resetea wallet y bank a 0, mantiene stats, inventory, buffs, prison, last_gamble, last_loss.
         Uso:
-          resetwallet <user_id>                    - Resetea un usuario
-          resetwallet --all <guild_id>             - Resetea todos los usuarios de un servidor
-          resetwallet --all                        - Resetea todos los usuarios de todos los servidores
+          resetwallet <user_id>         - Resetea un usuario
+          resetwallet --all [guild_id]  - Resetea TODOS los usuarios con dinero (opcional: filtra por servidor en cache)
+        NOTA: --all sin guild_id resetea TODOS los usuarios de la BD con wallet+bank > 0.
+              Con guild_id intenta filtrar por miembros en cache (puede ser incompleto sin intents.members).
         """
         if not args:
             print("[CONSOLA] Uso: resetwallet <user_id> | --all [guild_id]")
@@ -367,7 +368,7 @@ class ConsoleManager:
             print("[CONSOLA] Modulo de economia no disponible.")
             return
 
-        # Modo --all: todos los usuarios de un servidor o de todos
+        # Modo --all: todos los usuarios con dinero en la BD
         if args[0].lower() == "--all":
             guild_id = None
             if len(args) >= 2:
@@ -377,39 +378,58 @@ class ConsoleManager:
                     print("[CONSOLA] guild_id debe ser un numero.")
                     return
 
-            target_guilds = []
+            # Obtener miembros del servidor si se especificó guild_id (cache puede ser incompleto)
+            guild_members = set()
             if guild_id:
                 g = self.bot.get_guild(guild_id)
                 if not g:
                     print(f"[CONSOLA] Servidor {guild_id} no encontrado en cache.")
                     return
-                target_guilds = [g]
-            else:
-                target_guilds = list(self.bot.guilds)
+                # ADVERTENCIA: intents.members no está habilitado, cache puede estar vacío
+                for m in g.members:
+                    if not m.bot:
+                        guild_members.add(m.id)
+                if not guild_members:
+                    print(f"[CONSOLA] ⚠️ ADVERTENCIA: Cache de miembros vacío para {g.name} ({g.id}).")
+                    print("[CONSOLA]     (intents.members no está habilitado). Se resetearán TODOS los usuarios con dinero.")
+                    guild_members = None  # Fallback: no filtrar
+                else:
+                    print(f"[CONSOLA] Servidor: {g.name} ({g.id}) - {len(guild_members)} miembros en cache")
 
-            if not target_guilds:
-                print("[CONSOLA] El bot no esta en ningun servidor.")
-                return
+            # Consultar BD: todos los usuarios con wallet+bank > 0
+            print("[CONSOLA] Consultando base de datos...")
+            all_users = await economy_cog.db.get_all_users()
 
             total_reset = 0
-            for g in target_guilds:
-                print(f"[CONSOLA] Procesando servidor: {g.name} ({g.id})...")
-                for member in g.members:
-                    if member.bot:
-                        continue
-                    async with economy_cog.db.lock:
-                        user_proxy = await economy_cog.db.get_user_data(member.id)
-                        old_wallet = user_proxy.get("wallet", 0)
-                        old_bank = user_proxy.get("bank", 0)
-                        if old_wallet == 0 and old_bank == 0:
-                            continue
-                        user_proxy["wallet"] = 0
-                        user_proxy["bank"] = 0
-                        await economy_cog.db.save()
-                        total_reset += 1
-                        print(f"  - {member.display_name} ({member.id}): {old_wallet:,} + {old_bank:,} -> 0")
+            for uid_str in all_users:
+                user_id = int(uid_str)
+                # Filtrar por guild si tenemos miembros en cache
+                if guild_members is not None and user_id not in guild_members:
+                    continue
 
-            print(f"[CONSOLA] Reset completado. {total_reset} usuarios reseteados en {len(target_guilds)} servidor(es).")
+                async with economy_cog.db.lock:
+                    user_proxy = await economy_cog.db.get_user_data(user_id)
+                    old_wallet = user_proxy.get("wallet", 0)
+                    old_bank = user_proxy.get("bank", 0)
+                    if old_wallet == 0 and old_bank == 0:
+                        continue
+                    user_proxy["wallet"] = 0
+                    user_proxy["bank"] = 0
+                    await economy_cog.db.save()
+                    total_reset += 1
+
+                    # Nombre para output
+                    user_obj = self.bot.get_user(user_id)
+                    name_str = f"{user_obj.display_name} ({user_obj})" if user_obj else f"ID: {user_id}"
+                    print(f"  - {name_str}: {old_wallet:,} + {old_bank:,} -> 0")
+
+                    # Sincronizar rol millonario en servidores donde está
+                    for g in self.bot.guilds:
+                        if g.get_member(user_id):
+                            await economy_cog.actualizar_rol_millonario(g)
+
+            scope = f"servidor {guild_id}" if guild_id else "TODOS los servidores (BD global)"
+            print(f"[CONSOLA] Reset completado en {scope}. {total_reset} usuarios reseteados.")
             return
 
         # Modo usuario único
