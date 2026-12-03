@@ -3470,6 +3470,25 @@ class Economy(EconomyEventsMixin, EconomyDuelsMixin, commands.Cog):
 
         await ctx.reply(f"🔓 {member.mention} quedó libre. Su condena fue anulada por ivy.")
 
+    @commands.command(name="resetwallet", aliases=["rw", "resetear"], hidden=True)
+    @commands.is_owner()
+    async def resetwallet(self, ctx: commands.Context, target: discord.Member | None = None):
+        """Resetea wallet y bank a 0, mantiene stats, inventory, buffs y prison."""
+        member = target or ctx.author
+        async with self.db.lock:
+            user = await self.db.get_user_data(member.id)
+            old_wallet = user.get("wallet", 0)
+            old_bank = user.get("bank", 0)
+            user["wallet"] = 0
+            user["bank"] = 0
+            await self.db.save()
+
+        await ctx.reply(
+            f"💸 **Wallet reseteado para {member.mention}**\n"
+            f"💵 Antes: {old_wallet:,} {CURRENCY_SYMBOL} en mano, {old_bank:,} {CURRENCY_SYMBOL} en banco\n"
+            f"📊 **Mantenidos:** stats, inventory, buffs, prison, last_gamble, last_loss"
+        )
+
     @commands.command(name="jail", aliases=["cana", "carcel", "calabozo"])
     async def jail(self, ctx: commands.Context, target: discord.Member | None = None):
         """Verifica la situación penal de un usuario en el calabozo municipal."""
